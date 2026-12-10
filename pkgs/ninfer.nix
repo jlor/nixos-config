@@ -62,6 +62,12 @@ cudaPackages.backendStdenv.mkDerivation (finalAttrs: {
     cudaPackages.cuda_cudart # CUDA::cudart, and the libcuda stub for CUDA::cuda_driver
     cudaPackages.cuda_cccl # Thrust/CUB headers
     cudaPackages.cuda_nvtx # CUDA::nvtx3
+    # <cuda_profiler_api.h>, included by src/runtime/executor/measurement.cpp —
+    # the --gpu-timing support that is new in this rev. No find_package covers
+    # it, so a missing input is not a configure error: it compiles for several
+    # minutes and then fails on the include. That is why the configure-only
+    # check in docs/ai.md is necessary but not sufficient.
+    cudaPackages.cuda_profiler_api
     ffmpeg # libavformat, libavcodec, libavutil, libswscale
     # find_package(JPEG) in cmake/Dependencies.cmake, linked as JPEG::JPEG by
     # src/media/CMakeLists.txt. New in the 2026-12-05 rev: src/media/decode has
@@ -88,19 +94,37 @@ cudaPackages.backendStdenv.mkDerivation (finalAttrs: {
   ninjaFlags = [ "ninfer" "ninfer-serve" ];
 
   # Upstream ships no install target: "run NInfer from its source build tree".
+  #
+  # The engine is split across five SHARED libraries (ninfer_ops, ninfer_core,
+  # ninfer_cpu, ninfer_cpu_executor, ninfer_moe_cpu), so installing just the two
+  # binaries produces a package that builds cleanly and then cannot start:
+  # `ldd ninfer-serve` reports libninfer_*.so => not found. They go to $out/lib,
+  # and postFixup puts that on the RUNPATH.
   installPhase = ''
     runHook preInstall
     install -Dm755 apps/ninfer apps/ninfer-serve -t "$out/bin"
+
+    # Globbed rather than listed: which libraries exist is upstream's business
+    # and has already changed once. Fail loudly if the split changes again and
+    # this finds nothing, instead of shipping another package that cannot start.
+    mapfile -t libs < <(find . -name 'libninfer_*.so*' -type f)
+    if [ "''${#libs[@]}" -eq 0 ]; then
+      echo "no libninfer_*.so found; did upstream go back to static linking?" >&2
+      exit 1
+    fi
+    install -Dm755 "''${libs[@]}" -t "$out/lib"
     runHook postInstall
   '';
 
   # nixpkgs' ld wrapper turns every -L into a RUNPATH entry, which would leave
   # the libcuda stub ahead of the real driver and break at load time. This runs
   # after autoAddDriverRunpath, so the driver entry it added survives.
+  # Also prepends $out/lib so the binaries and the libraries find each other;
+  # the build tree paths they were linked against do not exist in the output.
   postFixup = ''
-    for bin in "$out"/bin/*; do
-      kept=$(patchelf --print-rpath "$bin" | tr ':' '\n' | grep -v '/lib/stubs$' | paste -sd: -)
-      patchelf --set-rpath "$kept" "$bin"
+    for f in "$out"/bin/* "$out"/lib/*.so*; do
+      kept=$(patchelf --print-rpath "$f" | tr ':' '\n' | grep -v '/lib/stubs$' | paste -sd: -)
+      patchelf --set-rpath "$out/lib''${kept:+:$kept}" "$f"
     done
   '';
 
