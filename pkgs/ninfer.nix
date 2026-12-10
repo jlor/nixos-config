@@ -18,6 +18,7 @@
 , autoAddDriverRunpath
 , cudaPackages_13_1
 , ffmpeg
+, libjpeg
 , hwloc
 , liburing
 , curl
@@ -62,6 +63,11 @@ cudaPackages.backendStdenv.mkDerivation (finalAttrs: {
     cudaPackages.cuda_cccl # Thrust/CUB headers
     cudaPackages.cuda_nvtx # CUDA::nvtx3
     ffmpeg # libavformat, libavcodec, libavutil, libswscale
+    # find_package(JPEG) in cmake/Dependencies.cmake, linked as JPEG::JPEG by
+    # src/media/CMakeLists.txt. New in the 2026-12-05 rev: src/media/decode has
+    # its own jpeg.cpp against <jpeglib.h> now instead of decoding stills
+    # through ffmpeg, so the October rev built fine without this.
+    libjpeg
     hwloc
     liburing
     curl
