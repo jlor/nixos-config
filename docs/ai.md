@@ -171,12 +171,32 @@ hand; Renovate doesn't watch it. To bump: set `rev`, run
 convert with `nix hash convert --to sri --hash-algo sha256 <hash>`, and check
 upstream's artifact format hasn't moved — it already broke v2 once.
 
-**Also diff the `ninfer-serve` flags.** They are not stable across revs, and CI
-only evaluates, so a removed flag only shows up when the service fails to start.
-The Qwen4 bump alone renamed `--kv-capacity` to `--context-capacity` (and
-changed it from a token count to a byte size), replaced `--lm-head-draft` with
-`--proposal-head`, and dropped `--device-state-slots` outright. The flag table
-lives in `src/product/config/schema.cpp`.
+Two things change across revs that CI cannot catch for you, because CI only
+evaluates — both of them bit the Qwen4 bump:
+
+- **Diff `cmake/Dependencies.cmake`** for new `find_package` /
+  `pkg_check_modules` lines and add the matching `buildInputs`. The 2026-12-05
+  rev added `find_package(JPEG)` (upstream grew its own
+  `src/media/decode/jpeg.cpp` instead of decoding stills through ffmpeg), and a
+  missing input fails in `configurePhase` — which at least fails in seconds
+  rather than after a long compile.
+- **Diff the `ninfer-serve` flags**, from the table in
+  `src/product/config/schema.cpp`. A removed flag only shows up when the service
+  fails to start, long after the build succeeded. The Qwen4 bump renamed
+  `--kv-capacity` to `--context-capacity` (and changed it from a token count to
+  a byte size), replaced `--lm-head-draft` with `--proposal-head`, and dropped
+  `--device-state-slots` outright.
+
+To check the dependency half without paying for the full 564-unit compile, build
+a configure-only override — it takes seconds and runs every `find_package`:
+
+```bash
+nix build -L --no-link --impure --expr '
+  let p = (builtins.getFlake "/home/jlor/nixos-config").nixosConfigurations.desktop.pkgs;
+  in (p.callPackage ./pkgs/ninfer.nix {}).overrideAttrs (o: {
+    ninjaFlags = [ ]; buildPhase = "echo configure ok"; installPhase = "mkdir -p $out"; postFixup = "";
+  })'
+```
 
 CUDA 13.1 is pinned rather than the newest available: upstream builds its own
 container on 13.1, and `cudaPackages_13_3` is incomplete in nixos-26.05
