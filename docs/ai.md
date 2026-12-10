@@ -154,13 +154,22 @@ whose serve recipe this one's flags are taken from.
 NInfer isn't in nixpkgs, so `pkgs/ninfer.nix` builds it from a pinned commit.
 Two consequences worth knowing:
 
-- **No binary cache.** 564 CUDA/C++ translation units compile on this machine,
-  which takes a while. It happens when `pkgs/ninfer.nix` changes or when
+- **No binary cache.** 1,669 ninja targets compile on this machine — measured
+  at **~9 minutes** on the 9800X3D's 16 cores. It happens when
+  `pkgs/ninfer.nix` changes *at all* (`installPhase` and `postFixup` are part of
+  the derivation hash, so even an install-only fix is a full rebuild) or when
   `cudaPackages_13_1` moves under it — including via a Renovate lock bump, which
   lands unattended through comin. The CUDA *toolkit* itself still comes from
   `cache.nixos-cuda.org`; only NInfer is built locally. The patched chat
   template hangs off `passthru`, which is outside the derivation hash, so
   retuning the effort mapping doesn't trigger a rebuild.
+- **Upstream has no install target** ("run NInfer from its source build tree"),
+  so `installPhase` places the artifacts by hand — and the engine is split
+  across five `SHARED` libraries (`ninfer_ops`, `ninfer_core`, `ninfer_cpu`,
+  `ninfer_cpu_executor`, `ninfer_moe_cpu`). Installing only the two binaries
+  builds cleanly and then cannot start, with `libninfer_*.so => not found`. The
+  libraries are globbed into `$out/lib` and `postFixup` prepends that to the
+  RUNPATH; the glob fails the build if it ever matches nothing.
 - **It is 5090-only by construction.** Upstream's CMake rejects any CUDA
   architecture other than `sm_120a`, so the package stops building the day the
   GPU changes.
@@ -187,15 +196,30 @@ evaluates — both of them bit the Qwen4 bump:
   a byte size), replaced `--lm-head-draft` with `--proposal-head`, and dropped
   `--device-state-slots` outright.
 
-To check the dependency half without paying for the full 564-unit compile, build
-a configure-only override — it takes seconds and runs every `find_package`:
+**Don't try to review a bump by reading diffs — build it.** The Qwen4 bump
+failed three times in a row, each time one layer further out than the last
+review had checked: a missing `find_package` input (configure), a missing bare
+`#include` that no `find_package` covers (compile, minutes in), and five
+uninstalled shared libraries (link, only visible via `ldd`). The build is ~9
+minutes; that is cheaper than a failed deploy, because **comin retries a broken
+build every 30 seconds forever** and each retry costs all 16 cores.
+
+So the procedure after setting `rev` and `hash` is:
 
 ```bash
+# 1. Build it for real, on a branch, before opening the PR.
 nix build -L --no-link --impure --expr '
   let p = (builtins.getFlake "/home/jlor/nixos-config").nixosConfigurations.desktop.pkgs;
-  in (p.callPackage ./pkgs/ninfer.nix {}).overrideAttrs (o: {
-    ninjaFlags = [ ]; buildPhase = "echo configure ok"; installPhase = "mkdir -p $out"; postFixup = "";
-  })'
+  in p.callPackage ./pkgs/ninfer.nix {}'
+
+# 2. Prove it can actually start: nothing unresolved.
+ldd result/bin/ninfer-serve | grep "not found"
+
+# 3. Prove every flag in ai.nix's ExecStart still exists, by running it against
+#    a path that does not exist. The engine echoes each accepted argument with
+#    [argv:N] provenance and should fail only on "open: No such file or
+#    directory" — any other error is a flag that moved.
+result/bin/ninfer-serve /nonexistent.ninfer --host 127.0.0.1 --port 8080 ...
 ```
 
 CUDA 13.1 is pinned rather than the newest available: upstream builds its own
