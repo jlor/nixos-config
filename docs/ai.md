@@ -10,14 +10,14 @@ work. Configured in `ai.nix` (the server, the model, both clients),
   "Why not Claude Code locally" below.
 - **omp:** `omp` ([oh-my-pi](https://github.com/can1357/oh-my-pi)) for the local
   model. `omp` for a session, `omp -p "..."` for one shot,
-  `omp --model ninfer/qwen3.8-27b` to force the local provider, `omp models ninfer`
+  `omp --model ninfer/qwen4-35b-a3b` to force the local provider, `omp models ninfer`
   to check discovery. Its `web_search` runs client-side, so the local model can
   still search the web.
 - **The engine:** [NInfer](https://github.com/Neroued/ninfer) serves an
-  abliterated Qwen3.8-27B NVFP4. Written for this exact GPU, so it's two to three
-  times faster than Ollama was, with a 204,800-token context instead of 64k.
-  - **Not started at boot.** It holds ~24 GiB of VRAM for as long as it runs,
-    which a game then has to compete for, so it's started on demand:
+  uncensored Qwen4-35B-A3B NVFP4. Written for this exact GPU, so it's two to three
+  times faster than Ollama was, with a 262,144-token context instead of 64k.
+  - **Not started at boot.** It holds ~30 GiB of the card's 32 GiB for as long as
+    it runs, which leaves a game nothing to work with, so it's started on demand:
     ```bash
     sudo systemctl start ninfer   # and `stop` when you're done
     ```
@@ -29,7 +29,7 @@ work. Configured in `ai.nix` (the server, the model, both clients),
     ```bash
     curl http://127.0.0.1:8080/v1/chat/completions \
       -H 'Content-Type: application/json' \
-      -d '{"model":"qwen3.8-27b","messages":[{"role":"user","content":"hello"}],"max_tokens":256}'
+      -d '{"model":"qwen4-35b-a3b","messages":[{"role":"user","content":"hello"}],"max_tokens":256}'
     ```
 - Local models are far weaker than Claude at multi-step coding; good for offline
   use, quick questions and privacy-sensitive code.
@@ -44,16 +44,18 @@ use them:
 
 | Feature | Result |
 |---|---|
-| `output_config.effort: high` | Rejected by Qwen's chat template (see below) |
+| `output_config.effort: high` | Was rejected by Qwen3.8's chat template; `high` is a valid rung on Qwen4, so this one happens to have healed |
 | `web_search_20250305` | *"requires its predefined prompt schema or server executor, which NInfer does not provide"* |
 | `thinking.display: omitted` | *"requires encrypted hidden-reasoning restore semantics that NInfer does not provide"* |
 
 Each needs a separate workaround, and there is no reason to think the list is
-finished. omp avoids the whole class by speaking `openai-completions`.
+finished — note that the effort row healed by accident, on a model swap, not
+because anything was fixed. omp avoids the whole class by speaking
+`openai-completions`.
 
 ## Reasoning effort is normalised
 
-Qwen3.8's chat template accepts only `xhigh`/`medium`/`low` and **raises** on
+Qwen4's chat template accepts only `xhigh`/`high`/`low`/`off` and **raises** on
 anything else rather than clamping, so `pkgs/ninfer.nix` patches it and passes
 it with `--chat-template`.
 
@@ -63,32 +65,50 @@ it clamps `xhigh`/`max` down to `high` itself:
 
 | `omp --thinking=` | sends | mapped to |
 |---|---|---|
-| `minimal`, `off` | `minimal` | `low` |
+| `minimal`, `off` | `minimal` | `off` |
 | `low` | `low` | unchanged |
-| `medium` | `medium` | unchanged |
-| `high`, `xhigh`, `max`, `auto` (default) | `high` | `xhigh` |
+| `medium` | `medium` | `high` |
+| `high`, `xhigh`, `max`, `auto` (default) | `high` | unchanged |
 
-Both mapped rungs come up in normal use — the default lands on `high`, and
-`--thinking=off` lands on `minimal` — so without the patch omp fails on every
-request out of the box.
+Only one mapped rung comes up in normal use (`--thinking=off`), but the patch is
+still load-bearing: `medium` would otherwise raise.
 
-`high` folds to `xhigh` because that is the template's own default, so an
-explicit `high` behaves exactly like sending no effort at all. `max` is also
-mapped but never actually emitted by omp; it's kept for the `/v1/messages`
-endpoint NInfer still serves, where the ladder is
-`low`/`medium`/`high`/`xhigh`/`max`. Genuinely unknown values still raise.
+This is a smaller patch than the Qwen3.8 one it replaces, and inverts one of its
+decisions. `high` now passes through **untouched** rather than folding up to
+`xhigh`, for the same reason the old patch folded it: the goal is that an
+explicit `high` behaves like sending no effort at all, and `high` is Qwen4's own
+default where `xhigh` was Qwen3.8's. Folding it would silently run every default
+omp request at maximum reasoning.
+
+`minimal` maps to `off`, which Qwen3.8 couldn't express — it had no `off` rung,
+so `--thinking=off` used to land on `low` and still think a little. It now
+actually disables thinking.
+
+`medium` rounds up to `high` (the nearer rung, and the default). `max` needs no
+mapping now: omp never emits it, and on the `/v1/messages` endpoint NInfer still
+serves — ladder `low`/`medium`/`high`/`xhigh`/`max` — `medium` is handled above
+and `max` is already valid. Genuinely unknown values still raise.
 
 ## The model
 
-[huihui-ai's abliteration](https://huggingface.co/huihui-ai/Huihui-Qwen3.8-27B-abliterated)
-of Qwen3.8-27B — the refusal directions removed from the base weights — converted
-to a `.ninfer` artifact by a third party and published as
-`lyf/Qwen3.8-27B-Huihui-Abliterated-NInfer-NVFP4`. Apache-2.0, like the official
-checkpoints. Abliteration also costs some instruction-following accuracy, which
-is the part that shows up when driving an agent loop rather than chatting.
+[OpenUncensored's directional ablation](https://huggingface.co/OpenUncensored/Qwen4-35B-A3B-Uncensored)
+of Qwen4-35B-A3B — the refusal directions removed from the base weights, 78
+tensors differing from stock (the residual writers in layers 8–33) — quantized
+to a native `.ninfer` artifact and published as
+[`tuolaku/qwen4_35b_a3b_uncensored_allowA4.ninfer`](https://huggingface.co/tuolaku/qwen4_35b_a3b_uncensored_allowA4.ninfer).
+Apache-2.0, like the official checkpoints. Removing refusals also costs some
+instruction-following accuracy, which is the part that shows up when driving an
+agent loop rather than chatting.
+
+Not huihui-ai's abliteration, which the Qwen3.8 artifact used. huihui does
+publish [`Huihui-Qwen4-35B-A3B-abliterated`](https://huggingface.co/huihui-ai/Huihui-Qwen4-35B-A3B-abliterated),
+but the only `.ninfer` conversion of it needs the **NInfer-all** fork — "stock
+NInfer builds refuse these files" — and this repo builds upstream NInfer. If a
+stock-compatible huihui conversion appears, it's a drop-in `modelRepo` /
+`modelFile` / `modelSha256` change.
 
 `ninfer-model.service` downloads it in the background after the first boot and
-verifies it against the checksum published in the repo's `SHA256SUMS`. The
+verifies it against the checksum published in the repo's model card. The
 download is resumable and the unit is a no-op once the model is in place, so a
 failed download just retries — after a minute at first, backing off to every ten
 minutes, and giving up into `systemctl --failed` after ten tries in six hours so
@@ -96,23 +116,19 @@ a permanent failure stops re-downloading. `journalctl -fu ninfer-model` follows
 it; starting `ninfer` before it finishes just waits on it, since the server
 requires the unit.
 
-Budget roughly 40 GiB of free space while it runs: the published file is a **v2**
-container and the current engine only loads v3, so the unit upgrades it with
-upstream's own `upgrade_ninfer_v2_to_v3.py` and both copies exist briefly. The v2
-download is deleted afterwards.
+Budget 32 GiB of free space. This artifact is a native **v3** container, so it
+goes straight into place — no v2→v3 upgrade step, and so no second full-size
+rewrite and no transient double copy. That upgrade used to be the one place this
+setup fell short of the repo's usual reproducibility (its tool stamped a fresh
+`uuid4` into every output, leaving nothing to pin a checksum against); the file
+that is verified is now the file that is served.
 
-That upgrade is the one place this setup falls short of the repo's usual
-reproducibility: the tool stamps a fresh `uuid4` into every output, so the result
-is not byte-for-byte reproducible and there is no checksum to pin it against.
-Integrity rests on the *downloaded* file, which is verified, plus the pinned
-NInfer commit the tool comes from. The upgrade is gated on
-`(model_id, weights_id)` and object count — this artifact reports
-`qwen3.8-27b` / `nvfp4` / 1124 objects, which is a combination the tool accepts.
-
-The artifact carries text (773 tensors), vision (333), MTP (12) and the
-optimized proposal head, but no DFlash2 — so `ai.nix` runs
-`--spec mtp --draft-tokens 3 --lm-head-draft`. Vision is off, because it has to
-be chosen at startup and costs VRAM; add `--vision` to `ExecStart` for image and
+The artifact carries text, vision, MTP **and** a DFlash2 draft, which the
+Qwen3.8 one lacked — so `ai.nix` runs `--spec dflash2 --draft-tokens 7
+--proposal-head full`. Its 10.73 GiB NF4 PLE n-gram table is resident in host
+RAM rather than VRAM (`--ple-placement auto` picks that on a 5090; `host` and
+`disk` are the explicit alternatives). Vision is off, because it has to be
+chosen at startup and costs VRAM; add `--vision` to `ExecStart` for image and
 video prompts.
 
 Vision being off is a two-sided setting: `config/omp/models.yml` declares
@@ -123,15 +139,15 @@ with `400 Vision is disabled for this server`. That fails *compaction*, not just
 image prompts, so a long session stops being able to continue at all. If you add
 `--vision`, add `image` back to the `input` list in the same change; budget for
 it first, since the fixed vision allocations plus the media buffers
-(`--media-cache-mib` 1024 and `--media-live-mib` 2048 by default) land on a card
-where the 200k KV cache already leaves only ~2 GiB free, so expect to lower
-`--max-context` and `--kv-capacity` to fit.
+(`--media-cache-capacity` 1GiB and `--media-live-capacity` 2GiB by default) land
+on a card where the 256k context pool already leaves little free, so expect to
+lower `--max-context` to fit.
 
 NInfer serves exactly one resident model per process, so unlike Ollama there's no
 pulling another one on a whim. Swapping means editing `ai.nix` and
-re-downloading; the official (non-abliterated) artifacts are at
-`neroued/Qwen3.8-27B-nvfp4-NInfer` and friends, are already v3, and additionally
-carry DFlash2.
+re-downloading; the official (censored) artifact is at
+[`neroued/Qwen4-35B-A3B-NInfer`](https://huggingface.co/neroued/Qwen4-35B-A3B-NInfer),
+whose serve recipe this one's flags are taken from.
 
 ## Building it
 
@@ -142,9 +158,9 @@ Two consequences worth knowing:
   which takes a while. It happens when `pkgs/ninfer.nix` changes or when
   `cudaPackages_13_1` moves under it — including via a Renovate lock bump, which
   lands unattended through comin. The CUDA *toolkit* itself still comes from
-  `cache.nixos-cuda.org`; only NInfer is built locally. The Python upgrade tool
-  hangs off `passthru`, which is outside the derivation hash, so touching it
-  doesn't trigger a rebuild.
+  `cache.nixos-cuda.org`; only NInfer is built locally. The patched chat
+  template hangs off `passthru`, which is outside the derivation hash, so
+  retuning the effort mapping doesn't trigger a rebuild.
 - **It is 5090-only by construction.** Upstream's CMake rejects any CUDA
   architecture other than `sm_120a`, so the package stops building the day the
   GPU changes.
@@ -153,8 +169,14 @@ Upstream has no tags or releases, so the commit in `pkgs/ninfer.nix` is bumped b
 hand; Renovate doesn't watch it. To bump: set `rev`, run
 `nix-prefetch-url --unpack https://github.com/Neroued/ninfer/archive/<rev>.tar.gz`,
 convert with `nix hash convert --to sri --hash-algo sha256 <hash>`, and check
-upstream's artifact format hasn't moved — it already broke v2 once, and this
-model depends on the upgrade tool continuing to accept it.
+upstream's artifact format hasn't moved — it already broke v2 once.
+
+**Also diff the `ninfer-serve` flags.** They are not stable across revs, and CI
+only evaluates, so a removed flag only shows up when the service fails to start.
+The Qwen4 bump alone renamed `--kv-capacity` to `--context-capacity` (and
+changed it from a token count to a byte size), replaced `--lm-head-draft` with
+`--proposal-head`, and dropped `--device-state-slots` outright. The flag table
+lives in `src/product/config/schema.cpp`.
 
 CUDA 13.1 is pinned rather than the newest available: upstream builds its own
 container on 13.1, and `cudaPackages_13_3` is incomplete in nixos-26.05
@@ -172,7 +194,7 @@ own ceiling just means omp builds prompts the engine then refuses.
 runtime (`omp setup`, `/model`, `/settings`), so declaring it would either fight
 the app or drift silently from the repo. The consequence is that the chosen
 default model is machine state, not repo state: after a reinstall, run
-`omp setup` once, or use `omp --model ninfer/qwen3.8-27b` explicitly. Upstream
+`omp setup` once, or use `omp --model ninfer/qwen4-35b-a3b` explicitly. Upstream
 ships a home-manager module that writes `config.yml` as a *writable* copy for
 this reason; this repo does not use it (see `pkgs/omp.nix` for why the flake
 isn't consumed at all).
@@ -188,6 +210,6 @@ of the weights, so stop the service first:
 
 ```bash
 sudo systemctl stop ninfer
-ninfer /var/lib/ninfer/qwen3_8_27b_nvfp4.ninfer \
+ninfer /var/lib/ninfer/qwen4_35b_a3b_uncensored_allowA4.ninfer \
   --prompt "Explain prefill and decode." --max-context 32768 --max-new 2048
 ```

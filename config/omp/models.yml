@@ -1,10 +1,10 @@
 # omp provider for the local model NInfer serves.
 #
 # ai.nix is the source of truth for the four values repeated here: the --port
-# (8080), the --model-id (qwen3.8-27b), the --max-context (204800) and whether
-# --vision is passed. Keep them in sync — nothing checks this automatically,
-# and a contextWindow larger than the engine's own ceiling means omp will
-# happily build prompts the engine then refuses.
+# (8080), the --model-id (qwen4-35b-a3b), the --max-context (262144) and
+# whether --vision is passed. Keep them in sync — nothing checks this
+# automatically, and a contextWindow larger than the engine's own ceiling means
+# omp will happily build prompts the engine then refuses.
 #
 # The OpenAI surface is deliberate. NInfer also speaks Anthropic Messages, but
 # that invites clients to expect hosted platform features it cannot provide
@@ -17,13 +17,13 @@ providers:
     # wants a non-empty key for an openai-completions provider.
     apiKey: dummy
     models:
-      - id: qwen3.8-27b
-        name: Qwen3.8-27B abliterated (local)
-        contextWindow: 204800
+      - id: qwen4-35b-a3b
+        name: Qwen4-35B-A3B uncensored (local)
+        contextWindow: 262144
         maxTokens: 32000
         # The artifact carries vision tensors, but ai.nix starts the server
-        # without --vision (it costs VRAM the 200k KV cache is using), so the
-        # endpoint rejects any image block with
+        # without --vision (it costs VRAM the 256k context pool is using), so
+        # the endpoint rejects any image block with
         # "400 Vision is disabled for this server".
         #
         # Without this line omp assumes text+image for an openai-completions

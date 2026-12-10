@@ -21,7 +21,6 @@
 , hwloc
 , liburing
 , curl
-, python311
 }:
 
 let
@@ -35,13 +34,17 @@ cudaPackages.backendStdenv.mkDerivation (finalAttrs: {
   # No tags and no releases upstream, so pin a commit. Bumping it means a long
   # local CUDA rebuild, so it is deliberately manual: renovate.json only tracks
   # flake.lock and GitHub Actions, and neither sees this rev.
-  version = "0-unstable-2026-10-16";
+  #
+  # This rev is the one upstream published its own Qwen4-35B-A3B measurements
+  # against, so it is the engine the artifact's serve recipe is known good on.
+  # Anything older has no src/models/qwen4 at all.
+  version = "0-unstable-2026-12-05";
 
   src = fetchFromGitHub {
     owner = "Neroued";
     repo = "ninfer";
-    rev = "64d10fbf9f8e6bfc79ab0570b94674c5b9997929";
-    hash = "sha256-vwCnXyQPR6xY0r3JEg53EuHQkd4WbnKsNTvBtrL7LxM=";
+    rev = "2e805846161afe47f7eb5a3739f72d3c310d829b";
+    hash = "sha256-Q1RHYOxFNyopheuc1RwRTpCfb4FCIYGxC9VsAbvLmR0=";
   };
 
   nativeBuildInputs = [
@@ -95,63 +98,57 @@ cudaPackages.backendStdenv.mkDerivation (finalAttrs: {
     done
   '';
 
-  # Qwen3.8's chat template accepts only xhigh/medium/low as a reasoning effort
-  # and *raises* on anything else instead of clamping. Clients send their own
-  # ladders, so this folds the foreign rungs onto Qwen's.
+  # Qwen4's chat template accepts only xhigh/high/low/off as a reasoning effort
+  # and *raises* on anything else instead of clamping ("Unsupported reasoning
+  # effort"). Clients send their own ladders, so this folds the foreign rungs
+  # onto Qwen's.
   #
   # omp reaches the template through `chat_template_kwargs.reasoning_effort` on
   # /v1/chat/completions (not a top-level field), which NInfer passes straight
   # in. Captured off the wire, omp clamps to its catalog's ceiling itself:
   #
   #   omp --thinking=     sends            needs mapping
-  #   minimal, off        minimal          yes -> low
+  #   minimal, off        minimal          yes -> off
   #   low                 low              no
-  #   medium              medium           no
-  #   high, xhigh, max    high             yes -> xhigh
-  #   auto (the default)  high             yes -> xhigh
+  #   medium              medium           yes -> high
+  #   high, xhigh, max    high             no
+  #   auto (the default)  high             no
   #
-  # So both mapped rungs are hit in ordinary use: the default lands on high,
-  # and --thinking=off lands on minimal. Without this, omp fails by default.
+  # Smaller than the Qwen3.8 version of this patch, because Qwen4's ladder is a
+  # 1:1 match for omp's once the two names omp uses and Qwen4 doesn't are
+  # mapped: omp minimal/low/medium/high -> Qwen4 off/low/high/xhigh in spirit,
+  # but `high` is left alone on purpose.
   #
-  # high folds to xhigh because xhigh is the template's own default, so an
-  # explicit high behaves exactly like sending no effort at all; minimal folds
-  # to low as the bottom of both ladders.
+  # `high` passes through rather than folding up to xhigh — the opposite of
+  # what the Qwen3.8 patch did, and for the same reason. There, `high` was not
+  # a rung at all and xhigh was the template's default, so mapping up was
+  # forced. Here `high` *is* the template's own default, so passing it through
+  # is what makes an explicit high behave like sending no effort at all.
+  # Folding it to xhigh would instead silently run every default omp request at
+  # maximum reasoning.
   #
-  # `max` is latent, not observed: omp never emits it, and nothing currently
-  # points an Anthropic client at NInfer. It is kept because /v1/messages is
-  # still served, where low/medium/high/xhigh/max is the vocabulary.
+  # `medium` rounds up to `high` (the nearer rung, and the default) rather than
+  # down to `low`.
+  #
+  # `minimal` maps to `off`, which Qwen3.8 could not express — it had no off
+  # rung, so `--thinking=off` used to land on `low` and still think a little.
+  # It now actually disables thinking, which is what was asked for.
+  #
+  # `max` needs no mapping: omp never emits it, but /v1/messages is still
+  # served, where the vocabulary is low/medium/high/xhigh/max — and medium is
+  # handled above while max is already valid here.
   #
   # Genuinely unknown values still raise — the guard is widened, not removed.
   #
   # Patched rather than vendored so a `rev` bump picks up upstream's template
   # and only this normalisation stays ours.
   passthru.chatTemplate =
-    runCommand "qwen3_8-effort-normalised.jinja" { } ''
-      install -Dm644 ${finalAttrs.src}/tools/chat_templates/qwen3_8.jinja "$out"
+    runCommand "qwen4-effort-normalised.jinja" { } ''
+      install -Dm644 ${finalAttrs.src}/tools/chat_templates/qwen4.jinja "$out"
       substituteInPlace "$out" \
         --replace-fail \
-        "{%- set resolved_reasoning_effort = reasoning_effort|default('xhigh') %}" \
-        "{%- set resolved_reasoning_effort = reasoning_effort|default('xhigh') %}{%- if resolved_reasoning_effort in ('high', 'max') %}{%- set resolved_reasoning_effort = 'xhigh' %}{%- elif resolved_reasoning_effort == 'minimal' %}{%- set resolved_reasoning_effort = 'low' %}{%- endif %}"
-    '';
-
-  # The v2->v3 container upgrade ai.nix needs for the third-party artifact.
-  # Kept out of the main derivation deliberately: passthru is not part of the
-  # derivation hash, so adding this tool doesn't invalidate the CUDA build.
-  passthru.upgradeTool =
-    runCommand "ninfer-upgrade-v2-to-v3" { } ''
-      install -Dm755 ${finalAttrs.src}/tools/upgrade_ninfer_v2_to_v3.py \
-        "$out/libexec/ninfer/upgrade_ninfer_v2_to_v3.py"
-      substituteInPlace "$out/libexec/ninfer/upgrade_ninfer_v2_to_v3.py" \
-        --replace-fail '#!/usr/bin/env python3' '#!${python311.interpreter}'
-
-      # It installs the maintained chat template from a path relative to its own
-      # resolved location, so the tree has to stay next to it. The bin entry is
-      # a symlink because the script calls Path(__file__).resolve().
-      cp -r ${finalAttrs.src}/tools/chat_templates \
-        "$out/libexec/ninfer/chat_templates"
-      mkdir -p "$out/bin"
-      ln -s "$out/libexec/ninfer/upgrade_ninfer_v2_to_v3.py" \
-        "$out/bin/ninfer-upgrade-v2-to-v3"
+        "{%- set effort = reasoning_effort -%}" \
+        "{%- set effort = reasoning_effort -%}{%- if effort == 'medium' -%}{%- set effort = 'high' -%}{%- elif effort == 'minimal' -%}{%- set effort = 'off' -%}{%- endif -%}"
     '';
 
   meta = {
